@@ -2,8 +2,9 @@
  * Approval pending registry over the proxy: an ask through `ctx.approval`
  * becomes an answerable `approval/requested` mux frame (stable rpcId, replayed
  * verbatim on a later mux open), `respond` routes by the echoed rpcId and
- * validates the audit correlation, and the ask's abort signal withdraws the
- * question with a broadcast `cancelled`.
+ * validates the audit correlation, the ask's abort signal withdraws the
+ * question with a broadcast `cancelled`, and a question no client answers
+ * within the answer deadline settles fail-closed as `unavailable`.
  */
 
 import { describe, expect, it } from 'vitest'
@@ -18,16 +19,20 @@ import type { ApprovalRequestId } from '@deepseek-ai/dsh-user-approval'
 import type { ApiProxy, MuxFrame, RpcRequest } from '@deepseek-ai/dsh-host-apiproxy/api'
 import type { RpcId } from '@deepseek-ai/dsh-host-apiproxy/api/rpc'
 import { RpcId as mintRpcId } from '@deepseek-ai/dsh-host-apiproxy/api/rpc'
-import { createApiProxy } from '../src/api-proxy.ts'
+import { createApiProxy, type ApiProxyDefaults } from '../src/api-proxy.ts'
 
-async function harness(): Promise<{ ctx: Context; api: ApiProxy }> {
+async function harness(defaults: Partial<ApiProxyDefaults> = {}): Promise<{ ctx: Context; api: ApiProxy }> {
   const ctx = new Context()
   await ctx.plugin(SessionStore)
   await ctx.plugin(SystemPrompt, { persona: '' })
   await ctx.plugin(UserQuestionService)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(ApprovalService)
-  const api = createApiProxy(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+  const api = createApiProxy(ctx, {
+    defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
+    cwd: '/tmp',
+    ...defaults,
+  })
   return { ctx, api }
 }
 
@@ -326,5 +331,86 @@ describe('approval pending registry', () => {
     const agent = { session } as unknown as Agent
     const outcome = await ctx.waterfall('approval/request', { agent, toolName: 'x' }, () => Promise.resolve('unavailable' as const))
     expect(outcome).toBe('unavailable')
+  })
+
+  it('fails an unanswered question closed as unavailable when the answer deadline elapses', async () => {
+    // The requested frame went out but nobody answers — the lost/unrendered
+    // frame case. The bounded wait settles the ask fail-closed and completes
+    // the audit pair instead of parking the tool call forever.
+    const { ctx, api } = await harness({ approvalRequestTimeoutMs: 25 })
+    const abort = new AbortController()
+    const mux = openMux(api, abort)
+    const agent = agentOf(ctx)
+
+    const asked = ctx.approval.request({ agent, toolName: 'bash', reason: 'sandbox escalation' })
+    const requested = requestedOf(await mux.waitFor('approval/requested'))
+    const envelope = mux.envelopes.find(e => e.payload.type === 'approval/requested') as RpcRequest<MuxFrame>
+
+    await expect(asked).resolves.toBe('unavailable')
+    const resolved = await mux.waitFor('approval/resolved')
+    expect(resolved).toMatchObject({ approvalId: requested.approvalId, outcome: 'unavailable' })
+    // The audit pair completes: the decided event records the fail-closed outcome.
+    const decided = agent.session.events.find(event => event.type === 'approval/decided')
+    expect(decided?.data).toMatchObject({ id: requested.approvalId, outcome: 'unavailable' })
+    // A late answer finds nothing pending, and a fresh mux open replays no frame.
+    expect(await api.respond(answer(envelope.rpcId, requested.sessionId, requested.approvalId, 'allowed-once')))
+      .toEqual({ accepted: false, reason: 'not-pending' })
+    const reopen = new AbortController()
+    const mux2 = openMux(api, reopen)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(mux2.envelopes.some(e => e.payload.type === 'approval/requested')).toBe(false)
+    reopen.abort()
+    abort.abort()
+  })
+
+  it('clears the deadline when the client answers in time: no late unavailable settle', async () => {
+    const { ctx, api } = await harness({ approvalRequestTimeoutMs: 40 })
+    const abort = new AbortController()
+    const mux = openMux(api, abort)
+    const agent = agentOf(ctx)
+    const asked = ctx.approval.request({ agent, toolName: 'bash' })
+    const requested = requestedOf(await mux.waitFor('approval/requested'))
+    const envelope = mux.envelopes.find(e => e.payload.type === 'approval/requested') as RpcRequest<MuxFrame>
+    expect(await api.respond(answer(envelope.rpcId, requested.sessionId, requested.approvalId, 'allowed-once')))
+      .toEqual({ accepted: true })
+    await expect(asked).resolves.toBe('allowed-once')
+    // Outlive the deadline: the cleared timer must not broadcast a second outcome.
+    await new Promise(resolve => setTimeout(resolve, 60))
+    expect(mux.frames.filter(frame => frame.type === 'approval/resolved'))
+      .toEqual([expect.objectContaining({ outcome: 'allowed-once' })])
+    abort.abort()
+  })
+
+  it('withdraws as cancelled, not unavailable, when the ask aborts before the deadline', async () => {
+    const { ctx, api } = await harness({ approvalRequestTimeoutMs: 50 })
+    const abort = new AbortController()
+    const mux = openMux(api, abort)
+    const agent = agentOf(ctx)
+    const cancel = new AbortController()
+    const asked = ctx.approval.request({ agent, toolName: 'bash', signal: cancel.signal })
+    const requested = requestedOf(await mux.waitFor('approval/requested'))
+    cancel.abort()
+    await expect(asked).resolves.toBe('cancelled')
+    const resolved = await mux.waitFor('approval/resolved')
+    expect(resolved).toMatchObject({ approvalId: requested.approvalId, outcome: 'cancelled' })
+    abort.abort()
+  })
+
+  it('keeps refresh recovery inside the window: a late subscriber answers the replayed question', async () => {
+    // No mux subscriber when the ask publishes; one connects inside the
+    // deadline and receives the replayed frame — the bounded wait must not
+    // shorten the recovery path.
+    const { ctx, api } = await harness({ approvalRequestTimeoutMs: 500 })
+    const agent = agentOf(ctx)
+    const asked = ctx.approval.request({ agent, toolName: 'write' })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const abort = new AbortController()
+    const mux = openMux(api, abort)
+    const replayed = requestedOf(await mux.waitFor('approval/requested'))
+    const envelope = mux.envelopes.find(e => e.payload.type === 'approval/requested') as RpcRequest<MuxFrame>
+    expect(await api.respond(answer(envelope.rpcId, replayed.sessionId, replayed.approvalId, 'allowed-once')))
+      .toEqual({ accepted: true })
+    await expect(asked).resolves.toBe('allowed-once')
+    abort.abort()
   })
 })

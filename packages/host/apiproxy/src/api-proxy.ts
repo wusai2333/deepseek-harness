@@ -89,6 +89,9 @@ import type { ApprovalOutcome, ApprovalRequestId } from '@deepseek-ai/dsh-user-a
 // Side-effect type import: resolves the `approval/request` waterfall and
 // `ctx.get('approval')` without a value dependency on the seam (optional composition).
 import type {} from '@deepseek-ai/dsh-user-approval'
+// Fail-closed approval wait: fuses the ask's abort signal with the answer
+// deadline so an unanswered question settles `unavailable` instead of dangling.
+import { deadline, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import { approvalResponsePayloadSchema } from './api/approvals.schema.ts'
 import { imageLimitsProjectionSchema, sessionListMetadataProjectionSchema } from './api/sessions.schema.ts'
 import { questionResponsePayloadSchema } from './api/questions.schema.ts'
@@ -134,6 +137,12 @@ const SESSION_SEARCH_PROVIDER_CALL_LIMIT = 100
 const COLD_SUMMARY_BATCH_SIZE = 16
 /** Default maximum artifact size eligible for one cold blankness read. */
 export const DEFAULT_COLD_BLANK_PROBE_MAX_BYTES = 1024
+
+/** Default wait for one client answer to an approval question before the gateway fails closed. */
+export const DEFAULT_APPROVAL_REQUEST_TIMEOUT_MS = 300_000
+
+/** Abort-reason code marking an answer deadline, distinguishing it from the ask's own cancellation. */
+const APPROVAL_ANSWER_TIMEOUT = 'APPROVAL_ANSWER_TIMEOUT'
 
 /** Conversation message event types (the pagination counting unit). */
 const MESSAGE_TYPES = new Set(['user/message', 'assistant/message'])
@@ -660,6 +669,13 @@ export interface ApiProxyDefaults {
   /** Maximum artifact size eligible for one cold blankness read. */
   coldBlankProbeMaxBytes?: number
   /**
+   * How long one approval question waits for a client answer before the
+   * gateway settles it fail-closed as `unavailable`; positive and no greater
+   * than a schedulable timer delay. Defaults to
+   * {@link DEFAULT_APPROVAL_REQUEST_TIMEOUT_MS}.
+   */
+  approvalRequestTimeoutMs?: number
+  /**
    * Whether handing a path to the native opener can work at all — the
    * `hasDocument` capability the preset roster reports, and the switch
    * between opening a preset directory and answering its path as text.
@@ -1108,6 +1124,8 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
     ?? DEFAULT_SESSION_LOG_COMPRESSION_LEVEL
   const coldBlankProbeMaxBytes = defaults.coldBlankProbeMaxBytes
     ?? DEFAULT_COLD_BLANK_PROBE_MAX_BYTES
+  const approvalRequestTimeoutMs = defaults.approvalRequestTimeoutMs
+    ?? DEFAULT_APPROVAL_REQUEST_TIMEOUT_MS
   /** The seed model each create/resume declares; re-read so it never goes stale. */
   const agentOptions = (): AgentOptions => {
     const { provider, model } = defaults.defaultModelSelection()
@@ -1411,6 +1429,10 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
   // client disconnects — mux-open replays still-pending requested frames with
   // the same rpcId (the refresh-recovery baseline) — and withdraws on the
   // ask's own abort signal (turn cancel), pushing `cancelled` to subscribers.
+  // The wait is bounded too: a question no client answers within
+  // `approvalRequestTimeoutMs` settles fail-closed as `unavailable`, so a
+  // requested frame that is lost or never rendered cannot park the tool call
+  // (and its `approval/asked` audit half) forever.
   if (ctx.get('approval') !== undefined) {
     // Teardown parity with the question provider above: a gateway disposed
     // while approvals are pending settles every entry as 'cancelled' (the
@@ -1457,20 +1479,29 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
       if (approvalId === undefined) return next()
       const id = approvalId
       return new Promise<ApprovalOutcome>((resolve) => {
+        // The bounded wait: the deadline fuses the ask's abort signal with the
+        // answer timeout, so a requested frame that no client ever answers
+        // fails closed instead of leaving the ask promise unsettled.
+        const wait = deadline(req.signal, approvalRequestTimeoutMs, APPROVAL_ANSWER_TIMEOUT)
         const settle = (outcome: ApprovalOutcome): void => {
           /* v8 ignore next 3 -- defensive double-settle guard: respond() routes
              through the pending table (a settled id is not-pending before it can
              re-settle) and the first settle removes the abort listener, so no
              reachable path settles twice; kept against future settle callers. */
           if (!pendingApprovals.delete(pending.rpcId)) return
-          req.signal?.removeEventListener('abort', onAbort)
+          wait.signal.removeEventListener('abort', onAbort)
+          wait[Symbol.dispose]()
           broadcast({ type: 'approval/resolved', sessionId: pending.sessionId, approvalId: id, outcome })
           // A cancelled ask was already settled by the service's own signal
           // race, which discards this late resolution; resolving is a no-op
           // there and keeps this promise from dangling forever.
           resolve(outcome)
         }
-        const onAbort = (): void => { settle('cancelled') }
+        const onAbort = (): void => {
+          // The fused signal aborts for exactly one reason: the ask's own
+          // signal (withdrawal) or the answer deadline (fail closed).
+          settle(timeoutOf(wait.signal, APPROVAL_ANSWER_TIMEOUT) === undefined ? 'cancelled' : 'unavailable')
+        }
         const pending: PendingApproval = {
           rpcId: RpcId(randomUUID()),
           sessionId: req.agent.session.id,
@@ -1481,7 +1512,7 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
           resolve: settle,
         }
         pendingApprovals.set(pending.rpcId, pending)
-        req.signal?.addEventListener('abort', onAbort, { once: true })
+        wait.signal.addEventListener('abort', onAbort, { once: true })
         const envelope = requestedFrame(pending)
         for (const queue of muxQueues) queue.push(envelope)
       })

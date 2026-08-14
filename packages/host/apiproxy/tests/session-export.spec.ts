@@ -130,11 +130,12 @@ describe('session export compression config', () => {
     expect(ApiProxyService.Config({})).toEqual({
       sessionExportCompressionLevel: 6,
       coldBlankProbeMaxBytes: 1024,
+      approvalRequestTimeoutMs: 300_000,
     })
     expect(ApiProxyService.Config({ sessionExportCompressionLevel: 0 }))
-      .toEqual({ sessionExportCompressionLevel: 0, coldBlankProbeMaxBytes: 1024 })
+      .toEqual({ sessionExportCompressionLevel: 0, coldBlankProbeMaxBytes: 1024, approvalRequestTimeoutMs: 300_000 })
     expect(ApiProxyService.Config({ sessionExportCompressionLevel: 9 }))
-      .toEqual({ sessionExportCompressionLevel: 9, coldBlankProbeMaxBytes: 1024 })
+      .toEqual({ sessionExportCompressionLevel: 9, coldBlankProbeMaxBytes: 1024, approvalRequestTimeoutMs: 300_000 })
     for (const value of [-1, 10, 1.5]) {
       expect(() => ApiProxyService.Config({ sessionExportCompressionLevel: value } as never)).toThrow()
     }
@@ -144,11 +145,24 @@ describe('session export compression config', () => {
 describe('cold blank probe config', () => {
   it('accepts a per-Session byte bound including zero and rejects invalid bounds', () => {
     expect(ApiProxyService.Config({ coldBlankProbeMaxBytes: 0 }))
-      .toEqual({ sessionExportCompressionLevel: 6, coldBlankProbeMaxBytes: 0 })
+      .toEqual({ sessionExportCompressionLevel: 6, coldBlankProbeMaxBytes: 0, approvalRequestTimeoutMs: 300_000 })
     expect(ApiProxyService.Config({ coldBlankProbeMaxBytes: 2048 }))
-      .toEqual({ sessionExportCompressionLevel: 6, coldBlankProbeMaxBytes: 2048 })
+      .toEqual({ sessionExportCompressionLevel: 6, coldBlankProbeMaxBytes: 2048, approvalRequestTimeoutMs: 300_000 })
     for (const value of [-1, 1.5]) {
       expect(() => ApiProxyService.Config({ coldBlankProbeMaxBytes: value })).toThrow()
+    }
+  })
+})
+
+describe('approval request timeout config', () => {
+  it('defaults to five minutes, accepts positive bounds, and rejects unschedulable waits', () => {
+    expect(ApiProxyService.Config({}).approvalRequestTimeoutMs).toBe(300_000)
+    expect(ApiProxyService.Config({ approvalRequestTimeoutMs: 1 }).approvalRequestTimeoutMs).toBe(1)
+    expect(ApiProxyService.Config({ approvalRequestTimeoutMs: 1.5 }).approvalRequestTimeoutMs).toBe(1.5)
+    expect(ApiProxyService.Config({ approvalRequestTimeoutMs: 2_147_483_647 }).approvalRequestTimeoutMs)
+      .toBe(2_147_483_647)
+    for (const value of [0, -1, 2_147_483_648, Number.POSITIVE_INFINITY]) {
+      expect(() => ApiProxyService.Config({ approvalRequestTimeoutMs: value })).toThrow()
     }
   })
 })

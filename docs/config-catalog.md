@@ -750,10 +750,21 @@ export interface Config {
    * @default 1024
    */
   coldBlankProbeMaxBytes?: number
+  /**
+   * How long one approval question waits for a client answer before the
+   * gateway settles it fail-closed as `unavailable` — the bound that keeps a
+   * requested frame no client ever answers (lost transport, unrendered panel,
+   * no subscriber) from parking its tool call forever. Refresh recovery stays
+   * intact: a client that opens the mux within the window still answers the
+   * replayed question. Must be positive and schedulable (at most the largest
+   * timer delay).
+   * @default 300000
+   */
+  approvalRequestTimeoutMs?: number
 }
 ```
 
-Source: [`packages/host/apiproxy/src/index.ts:41`](../packages/host/apiproxy/src/index.ts)
+Source: [`packages/host/apiproxy/src/index.ts:46`](../packages/host/apiproxy/src/index.ts)
 
 <a id="deepseek-aidsh-host-directory-picker-browse"></a>
 
